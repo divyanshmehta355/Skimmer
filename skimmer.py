@@ -3,17 +3,18 @@ Skimmer: collects final download links by following
 listing -> card -> download button -> option -> generate -> server link.
 
 Storage: MongoDB (local, or a free MongoDB Atlas cluster).
-    Set MONGODB_URI in the environment (or pass --mongo-uri).
-    Default: mongodb://localhost:27017
+    Put MONGODB_URI in a .env file next to this script (see .env.example),
+    or set it as an environment variable, or pass --mongo-uri.
+    Default if none is set: mongodb://localhost:27017
 
 Setup:
     uv init skimmer && cd skimmer
-    uv add playwright pymongo
+    uv add playwright pymongo python-dotenv
     uv run playwright install chromium
 
 Usage:
-    uv run skimmer.py --base https://REAL-SITE --pages 1 --headed
-    MONGODB_URI="mongodb+srv://user:pass@cluster/..." uv run skimmer.py --base https://REAL-SITE --pages 50
+    uv run skimmer.py --base https://REAL-SITE --pages 1 --headed   # test one page
+    uv run skimmer.py --base https://REAL-SITE --pages 50            # 50 pages, one by one
     uv run skimmer.py --base https://REAL-SITE --pages 1 --csv links.csv   # also export a CSV
 """
 
@@ -25,6 +26,13 @@ from datetime import datetime, timezone
 import time
 
 from playwright.sync_api import sync_playwright
+
+try:  # load MONGODB_URI etc. from a local .env file (real env vars still win)
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
 
 # ---- Selectors (taken from the HTML you shared) -----------------------------
 CARD_LINK_SEL = "article.generate-columns h2.entry-title a"
@@ -49,7 +57,18 @@ class Store:
         self.client = client
         self.col = client[db_name][collection]
         self.col.create_index([("card_url", 1), ("quality", 1)], unique=True)
+        self.meta = client[db_name]["meta"]
         self.label = f"MongoDB ({db_name}.{collection})"
+
+    def get_progress(self, base):
+        """Last listing page fully completed for this site (0 if none)."""
+        d = self.meta.find_one({"_id": base})
+        return d["last_page"] if d else 0
+
+    def set_progress(self, base, page_no):
+        self.meta.update_one(
+            {"_id": base}, {"$set": {"last_page": page_no}}, upsert=True
+        )
 
     def done(self):
         cur = self.col.find({}, {"card_url": 1, "quality": 1, "_id": 0})
@@ -93,30 +112,26 @@ def close_extra_tabs(context, keep):
                 pass
 
 
-# ---- Step 1: listing pages -> cards ------------------------------------------
-def collect_cards(page, base, start, pages):
-    cards, seen = [], set()
-    for n in range(start, start + pages):
-        url = f"{base}/" if n == 1 else f"{base}/page/{n}/"
-        resp = page.goto(url, wait_until="domcontentloaded")
-        if resp is None or resp.status >= 400:
-            print(f"Listing page {n}: HTTP {resp.status if resp else '?'}, stopping.")
-            break
-        found = page.eval_on_selector_all(
-            CARD_LINK_SEL,
-            "els => els.map(e => ({title: e.textContent.trim(), url: e.href}))",
-        )
-        found = [
-            c for c in found if c["url"] not in seen and not c["url"].endswith("#")
-        ]
-        if not found:
-            print(f"Listing page {n}: no cards, stopping.")
-            break
-        for c in found:
+# ---- Step 1: ONE listing page -> cards ----------------------------------------
+def get_page_cards(page, base, n):
+    """Cards on listing page n, or None when there are no more pages."""
+    url = f"{base}/" if n == 1 else f"{base}/page/{n}/"
+    resp = page.goto(url, wait_until="domcontentloaded")
+    if resp is None or resp.status >= 400:
+        print(f"Listing page {n}: HTTP {resp.status if resp else '?'}, no more pages.")
+        return None
+    found = page.eval_on_selector_all(
+        CARD_LINK_SEL,
+        "els => els.map(e => ({title: e.textContent.trim(), url: e.href}))",
+    )
+    seen, cards = set(), []
+    for c in found:
+        if c["url"] not in seen and not c["url"].endswith("#"):
             seen.add(c["url"])
-        cards += found
-        print(f"Listing page {n}: {len(found)} cards")
-        pause(1.5, 3)
+            cards.append(c)
+    if not cards:
+        print(f"Listing page {n}: no cards, no more pages.")
+        return None
     return cards
 
 
@@ -207,15 +222,58 @@ def generate_and_extract(page, context, server_name):
     return chosen["href"], [(s["label"], s["href"]) for s in servers]
 
 
+# ---- Process one card (all its qualities) -----------------------------------
+def process_card(page, context, card, args, store, done, q_filter):
+    ok = fail = 0
+    try:
+        page.goto(card["url"], wait_until="domcontentloaded")
+        qualities = page.eval_on_selector_all(
+            QUALITY_BTN_SEL, "els => els.map(e => e.textContent.trim())"
+        )
+    except Exception as e:
+        print("  FAIL (card)", card["title"], "|", str(e).splitlines()[0])
+        return 0, 1
+
+    for i, quality in enumerate(qualities):
+        if q_filter and not any(q in quality.lower() for q in q_filter):
+            continue
+        if (card["url"], quality) in done:
+            continue
+        try:
+            options_page = open_download_page(page, card["url"], i)
+            gen_page = pick_option(options_page, args.preferred)
+            link, servers = generate_and_extract(gen_page, context, args.server)
+            extra = " | ".join(f"{l}: {h}" for l, h in servers) if args.servers else ""
+            store.save(card["url"], card["title"], quality, link, extra)
+            done.add((card["url"], quality))
+            ok += 1
+            print("  OK  ", card["title"], "|", quality)
+        except Exception as e:
+            fail += 1
+            print("  FAIL", card["title"], "|", quality, "|", str(e).splitlines()[0])
+        finally:
+            close_extra_tabs(context, keep=page)
+        pause(args.delay, args.delay + 2)
+    return ok, fail
+
+
 # ---- Main --------------------------------------------------------------------
 def main():
-    ap = argparse.ArgumentParser(description="Skimmer: collect final download links.")
+    ap = argparse.ArgumentParser(
+        description="Skimmer: collect final download links, page by page."
+    )
     ap.add_argument("--base", required=True, help="Site root, e.g. https://example.com")
     ap.add_argument(
-        "--start", type=int, default=1, help="First listing page (default 1)"
+        "--start",
+        type=int,
+        default=0,
+        help="First listing page. Default 0 = resume after the last completed page",
     )
     ap.add_argument(
-        "--pages", type=int, default=1, help="How many listing pages (default 1)"
+        "--pages",
+        type=int,
+        default=50,
+        help="How many listing pages to process (default 50)",
     )
     ap.add_argument(
         "--server",
@@ -245,7 +303,7 @@ def main():
     ap.add_argument("--db-name", default="skimmer", help="MongoDB database name")
     ap.add_argument("--collection", default="links", help="MongoDB collection name")
     ap.add_argument(
-        "--csv", default="", help="Also export the table to this CSV after the run"
+        "--csv", default="", help="Also export the collection to this CSV after the run"
     )
     ap.add_argument("--headed", action="store_true", help="Show the browser window")
     ap.add_argument(
@@ -260,7 +318,14 @@ def main():
 
     store = Store(args.mongo_uri, args.db_name, args.collection)
     done = store.done()
-    print(f"Storage: {store.label} | {len(done)} links already saved\n")
+    start = args.start if args.start > 0 else store.get_progress(base) + 1
+    last = start + args.pages - 1
+    print(f"Storage: {store.label} | {len(done)} links already saved")
+    print(f"Processing listing pages {start} to {last}, one page at a time\n")
+
+    ok = fail = 0
+    clean = True  # True while every page so far finished with no failures
+    reached_end = False
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -273,57 +338,46 @@ def main():
         context = browser.new_context()
         page = context.new_page()
 
-        cards = collect_cards(page, base, args.start, args.pages)
-        print(f"\nTotal cards: {len(cards)}\n")
-
-        ok = fail = 0
-        for card in cards:
+        for n in range(start, last + 1):
             try:
-                page.goto(card["url"], wait_until="domcontentloaded")
-                qualities = page.eval_on_selector_all(
-                    QUALITY_BTN_SEL, "els => els.map(e => e.textContent.trim())"
-                )
+                cards = get_page_cards(page, base, n)
             except Exception as e:
-                print("FAIL (card)", card["title"], e)
-                fail += 1
-                continue
+                print(
+                    f"Listing page {n}: error loading it ({str(e).splitlines()[0]}). Stopping."
+                )
+                break
+            if cards is None:
+                reached_end = True
+                break
 
-            for i, quality in enumerate(qualities):
-                if q_filter and not any(q in quality.lower() for q in q_filter):
-                    continue
-                if (card["url"], quality) in done:
-                    continue
+            print(f"=== Page {n}/{last}: {len(cards)} cards ===")
+            page_ok = page_fail = 0
+            for card in cards:
+                o, f_ = process_card(page, context, card, args, store, done, q_filter)
+                page_ok += o
+                page_fail += f_
+            ok += page_ok
+            fail += page_fail
 
-                try:
-                    options_page = open_download_page(page, card["url"], i)
-                    gen_page = pick_option(options_page, args.preferred)
-                    link, servers = generate_and_extract(gen_page, context, args.server)
-                    extra = (
-                        " | ".join(f"{l}: {h}" for l, h in servers)
-                        if args.servers
-                        else ""
-                    )
-                    store.save(card["url"], card["title"], quality, link, extra)
-                    done.add((card["url"], quality))
-                    ok += 1
-                    print("OK  ", card["title"], "|", quality)
-                except Exception as e:
-                    fail += 1
-                    print(
-                        "FAIL", card["title"], "|", quality, "|", str(e).splitlines()[0]
-                    )
-                finally:
-                    close_extra_tabs(context, keep=page)
-                pause(args.delay, args.delay + 2)
+            if page_fail == 0 and clean:
+                store.set_progress(base, n)  # safe resume point
+            else:
+                clean = False  # a failed page is retried on the next run
+            print(f"--- Page {n} done: {page_ok} saved, {page_fail} failed ---\n")
+            pause(1.5, 3)
 
         browser.close()
 
     if args.csv:
         store.export_csv(args.csv)
         print(f"Exported CSV -> {args.csv}")
+    if reached_end:
+        print("Reached the last page of the site.")
     print(
-        f"\nDone. {ok} saved this run, {fail} failed, {store.count()} total in MongoDB."
+        f"Done. {ok} saved this run, {fail} failed, {store.count()} total in MongoDB."
     )
+    if fail:
+        print("Some items failed. Run again to retry them (saved ones are skipped).")
     store.close()
 
 
