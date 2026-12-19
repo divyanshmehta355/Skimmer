@@ -207,6 +207,30 @@ def dump_state(context, tag, save_dir=""):
             pass
 
 
+# ---- Bot-check detection (detect and back off; we do not try to defeat it) ----
+class BotCheck(Exception):
+    """The site is showing a security / bot verification page."""
+
+
+def is_challenge(page):
+    try:
+        title = (page.title() or "").lower()
+        if "just a moment" in title or "attention required" in title:
+            return True
+        text = " ".join(page.inner_text("body", timeout=1500).split()).lower()[:400]
+        return any(
+            k in text
+            for k in (
+                "performing security verification",
+                "verify you are human",
+                "checking your browser",
+                "security check to access",
+            )
+        )
+    except Exception:
+        return False
+
+
 # ---- Step 4 + 5: click generate, read the server button's href ---------------
 SERVERS_READY_JS = """
 (sel) => [...document.querySelectorAll(sel)].some(
@@ -224,7 +248,19 @@ SERVERS_JS = """
 
 def generate_and_extract(page, context, server_name):
     """Click Generate, then READ (never click) the href of the chosen server button."""
-    page.wait_for_selector(GEN_BTN_SEL, state="visible", timeout=30000)
+    end, seen_challenge = time.time() + 30, None
+    while True:
+        if page.locator(GEN_BTN_SEL).is_visible():
+            break
+        if is_challenge(page):
+            seen_challenge = seen_challenge or time.time()
+            if time.time() - seen_challenge > 6:
+                raise BotCheck(f"security verification page at {page.url}")
+        else:
+            seen_challenge = None
+        if time.time() > end:
+            raise RuntimeError("generate button never appeared")
+        time.sleep(0.5)
 
     def close_stray(p):
         if p != page:
@@ -287,9 +323,11 @@ def process_card(page, context, card, args, store, done, q_filter):
             store.save(card["url"], card["title"], quality, link, extra)
             done.add((card["url"], quality))
             ok += 1
+            args.blocks = 0
             print("  OK  ", card["title"], "|", quality)
         except Exception as e:
             fail += 1
+            args.blocks = args.blocks + 1 if isinstance(e, BotCheck) else 0
             print("  FAIL", card["title"], "|", quality, "|", str(e).splitlines()[0])
             dump_state(
                 context,
@@ -298,6 +336,8 @@ def process_card(page, context, card, args, store, done, q_filter):
             )
         finally:
             close_extra_tabs(context, keep=page)
+        if args.blocks >= args.max_blocks:
+            break  # stop hammering a site that is challenging us
         pause(args.delay, args.delay + 2)
     return ok, fail
 
@@ -352,6 +392,12 @@ def main():
     )
     ap.add_argument("--headed", action="store_true", help="Show the browser window")
     ap.add_argument(
+        "--max-blocks",
+        type=int,
+        default=3,
+        help="Stop the run after this many bot-check pages in a row (default 3)",
+    )
+    ap.add_argument(
         "--debug",
         action="store_true",
         help="On failure, also save screenshots + HTML to ./debug",
@@ -360,6 +406,7 @@ def main():
         "--delay", type=float, default=2.0, help="Base delay between items, seconds"
     )
     args = ap.parse_args()
+    args.blocks = 0
 
     base = args.base.rstrip("/")
     args.preferred = args.preferred.strip()
@@ -406,8 +453,17 @@ def main():
                 o, f_ = process_card(page, context, card, args, store, done, q_filter)
                 page_ok += o
                 page_fail += f_
+                if args.blocks >= args.max_blocks:
+                    break
             ok += page_ok
             fail += page_fail
+
+            if args.blocks >= args.max_blocks:
+                print(
+                    f"\nSTOPPED: the site showed its security verification page "
+                    f"{args.blocks} times in a row. Not continuing from this network."
+                )
+                break
 
             if page_fail == 0 and clean:
                 store.set_progress(base, n)  # safe resume point
