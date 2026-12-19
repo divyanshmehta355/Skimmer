@@ -16,7 +16,11 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project
 
-# 2) Install Chromium and the system libraries it needs
+# 2) Playwright's bundled Node needs libatomic1, which python:slim lacks.
+#    Then install Chromium and its system libraries.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
 RUN uv run --no-sync playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 
