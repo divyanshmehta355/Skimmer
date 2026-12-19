@@ -25,6 +25,7 @@ import random
 from datetime import datetime, timezone
 import time
 
+from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
 
 try:  # load MONGODB_URI etc. from a local .env file (real env vars still win)
@@ -136,15 +137,36 @@ def get_page_cards(page, base, n):
 
 
 # ---- Step 2: card -> options page --------------------------------------------
+def find_options_page(context, deadline_s=25):
+    """Poll every open tab until one shows the options list (handles slow
+    new tabs, same-tab redirects and ad tabs that open first)."""
+    end = time.time() + deadline_s
+    while time.time() < end:
+        for pg in list(context.pages):
+            try:
+                if pg.locator(OPTION_SEL).count() > 0:
+                    return pg
+            except Exception:
+                pass
+        time.sleep(0.5)
+    return None
+
+
 def open_download_page(page, card_url, index):
+    context = page.context
     page.goto(card_url, wait_until="domcontentloaded")
     btn = page.locator(QUALITY_BTN_SEL).nth(index)
+    btn.wait_for(state="visible", timeout=20000)
     try:
-        with page.context.expect_page(timeout=4000) as info:
-            btn.click()
-        target = info.value  # click opened a new tab
-    except Exception:
-        target = page  # same-tab redirect
+        with context.expect_page(timeout=15000):  # click may open a new tab
+            btn.click(timeout=15000)
+    except PWTimeout:
+        pass  # no new tab: same-tab redirect or slow load
+    target = find_options_page(context)
+    if target is None:
+        raise RuntimeError(
+            "options list never appeared after clicking the download button"
+        )
     target.wait_for_load_state("domcontentloaded")
     return target
 
@@ -154,17 +176,35 @@ def pick_option(page, preferred):
     options = page.locator(OPTION_SEL)
     wanted = options.filter(has_text=preferred)
     link = wanted.first if wanted.count() else options.first
-    href = link.get_attribute("href")
+    href = link.get_attribute("href", timeout=5000)
 
     if href and href != "#" and not href.startswith("javascript"):
         page.goto(href, wait_until="domcontentloaded")
         return page
 
-    with page.context.expect_page() as info:
-        link.click()
+    with page.context.expect_page(timeout=15000) as info:
+        link.click(timeout=10000)
     target = info.value
     target.wait_for_load_state("domcontentloaded")
     return target
+
+
+# ---- Debug helper: what did the site actually show us? -----------------------
+def dump_state(context, tag, save_dir=""):
+    for i, pg in enumerate(list(context.pages)):
+        try:
+            text = " ".join(pg.inner_text("body", timeout=2000).split())[:160]
+            print(
+                f"      [debug] tab{i}: {pg.url} | title={pg.title()!r} | text={text!r}"
+            )
+            if save_dir:
+                os.makedirs(save_dir, exist_ok=True)
+                base = os.path.join(save_dir, f"{tag}_tab{i}")
+                pg.screenshot(path=base + ".png")
+                with open(base + ".html", "w", encoding="utf-8") as f:
+                    f.write(pg.content())
+        except Exception:
+            pass
 
 
 # ---- Step 4 + 5: click generate, read the server button's href ---------------
@@ -251,6 +291,11 @@ def process_card(page, context, card, args, store, done, q_filter):
         except Exception as e:
             fail += 1
             print("  FAIL", card["title"], "|", quality, "|", str(e).splitlines()[0])
+            dump_state(
+                context,
+                f"fail_{fail}_{int(time.time())}",
+                "debug" if args.debug else "",
+            )
         finally:
             close_extra_tabs(context, keep=page)
         pause(args.delay, args.delay + 2)
@@ -306,6 +351,11 @@ def main():
         "--csv", default="", help="Also export the collection to this CSV after the run"
     )
     ap.add_argument("--headed", action="store_true", help="Show the browser window")
+    ap.add_argument(
+        "--debug",
+        action="store_true",
+        help="On failure, also save screenshots + HTML to ./debug",
+    )
     ap.add_argument(
         "--delay", type=float, default=2.0, help="Base delay between items, seconds"
     )
