@@ -29,4 +29,4 @@ COPY skimmer.py ./
 
 # MONGODB_URI is NOT baked in: pass it at runtime (docker run -e / Render env var)
 # Override the arguments below at run time or in Render's "Docker Command".
-CMD ["uv", "run", "--no-sync", "skimmer.py", "--base", "https://REAL-SITE", "--pages", "50"]
+CMD ["uv", "run", "--no-sync", "skimmer.py", "--base", "https://xprimehub.rest", "--pages", "50"]
