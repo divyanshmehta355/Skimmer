@@ -7,6 +7,10 @@ Light on resources: ONE shared Chromium, a few isolated browser contexts
 Also: pipelined listing pages, batched MongoDB writes, resume, live dashboard (rich),
 and a startup menu that can wipe the database and re-scrape from page 1.
 
+Platform sync: before a card is scraped, its title is normalised (trim + lowercase) and looked up
+in the backend-owned `synced_titles` collection. Titles already there are skipped. That
+collection is READ-ONLY for Skimmer: it is only ever queried, never written, indexed or dropped.
+
 Storage: MongoDB (local or Atlas). Put MONGODB_URI in a .env file
 (see .env.example), or set it as an environment variable, or pass --mongo-uri.
 
@@ -103,7 +107,8 @@ class PlainUI:
     def summary(self, s):
         print(
             f"\nDone in {fmt_dur(s['elapsed'])}. {s['saved']} saved this run, "
-            f"{s['failed']} failed, {s['total']} total in MongoDB."
+            f"{s['failed']} failed, {s.get('skipped', 0)} skipped (already on the platform), "
+            f"{s['total']} total in MongoDB."
         )
         for line in s.get("notes", []):
             print(line)
@@ -138,6 +143,7 @@ class RichUI:
             blocks=0,
             max_blocks=3,
             buffered=0,
+            skipped=0,
         )
         self.workers = {}
         self.logs = collections.deque(maxlen=14)
@@ -275,7 +281,7 @@ class RichUI:
                 (f"{info.get('db_base', 0) + st['saved']}", "bold cyan"),
             ),
             Text.assemble(("Write queue  ", "dim"), (str(st["buffered"]), "bold")),
-            Text(""),
+            Text.assemble(("Synced skips  ", "dim"), (str(st["skipped"]), "bold")),
             Text(""),
         )
         progress = Panel(
@@ -361,6 +367,9 @@ class RichUI:
             "\n",
             ("Failed          ", "dim"),
             (str(s["failed"]), "bold red" if s["failed"] else "bold"),
+            "\n",
+            ("Skipped (synced) ", "dim"),
+            (str(s.get("skipped", 0)), "bold"),
             "\n",
             ("Total in MongoDB ", "dim"),
             (str(s["total"]), "bold cyan"),
@@ -472,6 +481,77 @@ class Store:
 
     def close(self):
         self.client.close()
+
+
+# ==== Platform sync: read-only view of `synced_titles` ===============================
+# Same whitespace set as JavaScript's String.prototype.trim(), so we match the backend's
+# `title.trim().toLowerCase()` exactly (Python's own strip() differs on a few exotic characters).
+JS_WHITESPACE = (
+    "\t\n\x0b\x0c\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
+def normalize_title(title):
+    """title.trim().toLowerCase(): the platform's definition of 'same video'."""
+    return (title or "").strip(JS_WHITESPACE).lower()
+
+
+class SyncedTitles:
+    """READ-ONLY access to the backend-owned `synced_titles` collection.
+
+    The only operations this class ever performs are find() and list_collection_names().
+    It has no insert, update, delete, index or drop code, and Store.wipe() never touches it.
+    """
+
+    def __init__(self, client, db_name, name="synced_titles"):
+        self._client, self._db_name, self.name = client, db_name, name
+        self._col = client[db_name][name]
+
+    def collection_exists(self):
+        try:
+            return self.name in self._client[self._db_name].list_collection_names()
+        except Exception:
+            return True  # can't tell (permissions): don't raise a false alarm
+
+    def existing(self, normalized_titles):
+        """Which of these normalised titles are already on the platform."""
+        titles, found = list(normalized_titles), set()
+        for i in range(0, len(titles), 500):
+            cur = self._col.find(
+                {"normalized_title": {"$in": titles[i : i + 500]}},
+                {"normalized_title": 1, "_id": 0},
+            )  # covered by the unique index
+            found.update(d["normalized_title"] for d in cur)
+        return found
+
+
+async def lookup_synced(synced, normalized_titles, attempts=5):
+    """One query for a whole listing page, with retries. Raises if it keeps failing:
+    we never scrape blind, because a title may already be on the platform."""
+    delay = 1
+    for i in range(attempts):
+        try:
+            return await asyncio.to_thread(synced.existing, normalized_titles)
+        except Exception as e:
+            if i == attempts - 1:
+                raise
+            ui.log(
+                "warn",
+                f"synced_titles lookup failed, retrying in {delay}s: {str(e).splitlines()[0]}",
+            )
+            await asyncio.sleep(delay)
+            delay *= 2
+
+
+async def split_synced(synced, cards):
+    """-> (cards to scrape, cards already on the platform)."""
+    norm = [normalize_title(c["title"]) for c in cards]
+    existing = await lookup_synced(synced, set(norm))
+    keep, skipped = [], []
+    for c, nt in zip(cards, norm):
+        (skipped if nt in existing else keep).append(c)
+    return keep, skipped
 
 
 # ==== Batched, order-safe writer ====================================================
@@ -800,12 +880,17 @@ class RunState:
         self.max_blocks = max_blocks
         self.blocks = 0  # consecutive bot-check pages
         self.ok = self.fail = 0
+        self.skipped = 0  # titles already on the platform
         self.stop = threading.Event()  # abort: too many bot checks / Ctrl+C
 
     def success(self):
         self.blocks = 0
         self.ok += 1
         ui.update(saved=self.ok, blocks=0)
+
+    def skip(self):
+        self.skipped += 1
+        ui.update(skipped=self.skipped)
 
     def failure(self, is_block):
         self.fail += 1
@@ -1043,6 +1128,7 @@ def confirm_wipe(store, db_name, links_n, cards_n):
     msg = (
         f"This PERMANENTLY deletes {links_n:,} saved links, {cards_n:,} finished-card marks and the "
         f"resume point from the '{db_name}' database (collections: links, cards, meta). "
+        f"The platform's synced_titles collection is never touched. "
         f"It cannot be undone, and everything is re-scraped from page 1."
     )
     if HAS_RICH:
@@ -1216,9 +1302,21 @@ async def amain(args):
         f"{len(done)} links and {len(done_cards)} cards already finished; starting at page {start}",
     )
     writer.start()
+    synced = SyncedTitles(store.client, args.db_name, args.synced_collection)
+    if synced.collection_exists():
+        ui.log(
+            "info",
+            f"Sync check on: skipping titles found in {args.db_name}.{args.synced_collection} (read-only)",
+        )
+    else:
+        ui.log(
+            "warn",
+            f"Collection '{args.synced_collection}' not found in '{args.db_name}': treating it as empty. "
+            f"Check --synced-collection / --db-name if that is unexpected.",
+        )
     t0 = time.time()
 
-    notes, reached_end = [], False
+    notes, reached_end, sync_error = [], False, None
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=not args.headed, args=launch_args(args)
@@ -1259,9 +1357,30 @@ async def amain(args):
                     reached_end = True
                     ui.update(total_pages=n - start)
                     break
+                try:
+                    keep, skipped = await split_synced(synced, cards)
+                except Exception as e:
+                    sync_error = str(e).splitlines()[0]
+                    ui.log(
+                        "warn",
+                        f"Cannot read synced_titles: {sync_error}. Stopping instead of scraping blind.",
+                    )
+                    state.stop.set()
+                    break
                 tracker.register(n, len(cards))
-                ui.log("info", f"Page {n}: {len(cards)} cards queued")
-                for c in cards:
+                ui.log(
+                    "info",
+                    f"Page {n}: {len(keep)} cards queued"
+                    + (
+                        f", {len(skipped)} already on the platform (skipped)"
+                        if skipped
+                        else ""
+                    ),
+                )
+                for _ in skipped:  # skipped = finished, but nothing is recorded:
+                    state.skip()  # if the platform deletes the video later, a rerun picks it up again
+                    await tracker.card_done(n, 0, 0)
+                for c in keep:
                     await q.put((n, c))
                 await apause(0.8, 1.6)
             await q.join()  # wait for everything queued to finish
@@ -1277,7 +1396,12 @@ async def amain(args):
             f"WARNING: MongoDB writes kept failing. Unsaved results were written to {saved}"
         )
 
-    if state.stop.is_set() and state.blocks >= state.max_blocks:
+    if sync_error:
+        notes.append(
+            f"STOPPED: could not read synced_titles ({sync_error}). Nothing was scraped for the page "
+            f"being checked. Fix the connection and run again to resume."
+        )
+    elif state.stop.is_set() and state.blocks >= state.max_blocks:
         notes.append(
             f"STOPPED: the site showed its security verification page {state.blocks} "
             f"times in a row. Not continuing from this network."
@@ -1300,6 +1424,7 @@ async def amain(args):
             elapsed=time.time() - t0,
             saved=state.ok,
             failed=state.fail,
+            skipped=state.skipped,
             total=store.count(),
             notes=notes,
         )
@@ -1357,6 +1482,11 @@ def main():
         help="MongoDB connection string (default: $MONGODB_URI or localhost)",
     )
     ap.add_argument("--db-name", default="skimmer", help="MongoDB database name")
+    ap.add_argument(
+        "--synced-collection",
+        default="synced_titles",
+        help="Platform-owned collection of already-synced titles, read-only (default 'synced_titles')",
+    )
     ap.add_argument("--collection", default="links", help="MongoDB collection name")
     ap.add_argument(
         "--csv", default="", help="Also export the collection to this CSV after the run"
